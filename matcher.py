@@ -1,6 +1,7 @@
 """Поиск предметов из БД в распознанном тексте (быстрый нечёткий поиск)."""
 import difflib
 import re
+from itertools import combinations
 
 import config
 
@@ -36,6 +37,18 @@ def norm_en(s: str) -> str:
 
 _PRIME = norm_ru("Прайм")
 _BLUEPRINT = norm_ru("Чертёж")
+
+
+def source_tokens(text):
+    """Нормализованные слова надписи (по порядку) — чтобы сравнивать надписи между собой."""
+    return tuple(t for t in (norm_ru(w) for w in _TOKEN.findall(text)) if t)
+
+
+def is_fragment_of(sub, whole):
+    """Надпись sub целиком входит в whole подряд и в том же порядке — значит, это лишь обрывок
+    уже найденной подписи (например, «Чертёж Вольт Прайм» внутри «Чертёж Вольт Прайм Каркас»)."""
+    n = len(sub)
+    return 0 < n < len(whole) and any(whole[i:i + n] == sub for i in range(len(whole) - n + 1))
 
 
 class _Index:
@@ -108,8 +121,11 @@ class Matcher:
     def find(self, lines, cutoff=config.FUZZY_CUTOFF):
         """[{'ru_name','slug','score','source'}] без дублей, в порядке появления."""
         def clean(tokens):
-            # одиночные "x"/"х" остаются от множителя "x2"
-            return [t for t in tokens if t.lower() not in ("x", "х")]
+            # одиночные "x"/"х" остаются от множителя "x2"; одиночная латинская буква
+            # среди русских слов («Прайм F Рукоять») — шум от иконки
+            cyr = any(re.search(r"[А-Яа-яЁё]", t) for t in tokens)
+            return [t for t in tokens
+                    if t.lower() not in ("x", "х") and not (cyr and len(t) == 1 and t.isascii())]
 
         token_lines = [clean(_TOKEN.findall(ln)) for ln in lines]
 
@@ -206,7 +222,6 @@ class Matcher:
         # то же для трёх кусков (название в 3 строки, разорванное иконкой)
         rest = [i for i in missing if i not in consumed and not per_label[i]]
         if 3 <= len(rest) <= 10:
-            from itertools import combinations
             for trio in combinations(rest, 3):
                 if any(per_label[i] or i in consumed for i in trio):
                     continue
@@ -216,22 +231,17 @@ class Matcher:
                     per_label[trio[0]] = res
                     consumed.update(trio[1:])
 
-        found, unmatched, order = {}, [], 0
+        found, unmatched = {}, []
         for idx, (lines, res) in enumerate(zip(labels, per_label)):
             if idx in consumed:
                 continue
             if not res:
                 unmatched.append(" ".join(lines))
-            meta = getattr(lines, "meta", None) or {}
-            rank, qty = meta.get("rank"), 1
             for m in res:
-                key = (m["slug"], rank)
-                prev = found.get(key)
+                prev = found.get(m["slug"])
                 if prev is None:
-                    found[key] = dict(m, order=order, meta={"rank": rank, "qty": qty})
-                    order += 1
-                else:   # такой же предмет повторился — показываем один раз
-                    if m["score"] > prev["score"]:
-                        prev["score"], prev["source"] = m["score"], m["source"]
+                    found[m["slug"]] = dict(m, order=len(found))
+                elif m["score"] > prev["score"]:       # такой же предмет повторился — показываем один раз
+                    prev["score"], prev["source"] = m["score"], m["source"]
         matches = sorted(found.values(), key=lambda m: m["order"])[: MAX_RESULTS * 4]
         return matches, unmatched

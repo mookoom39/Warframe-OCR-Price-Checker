@@ -1,7 +1,8 @@
 """Буфер обмена -> изображение -> текст (Tesseract)."""
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
-from PIL import Image, ImageGrab, ImageOps, ImageFilter, ImageStat
+from PIL import Image, ImageGrab, ImageOps, ImageFilter
 import pytesseract
 
 import config
@@ -148,7 +149,7 @@ def clean_text(raw: str) -> str:
 # ---------------------------------------------------------------------------
 # Подписи предметов в сетке: слова с координатами -> строки -> подписи
 # ---------------------------------------------------------------------------
-def _group_words(words, gap_factor=1.3, boxes_out=None):
+def _group_words(words, gap_factor=1.3):
     """words: [(left, top, width, height, text)] -> [[строка1, строка2, ...], ...]
     Каждая внутренняя группа — одна подпись предмета (она может быть в 2-3 строки)."""
     if not words:
@@ -216,15 +217,11 @@ def _group_words(words, gap_factor=1.3, boxes_out=None):
     items = []
     for s in segments:
         if s["parent"] is None:
-            chain, segs, cur = [], [], s
+            chain, cur, last = [], s, s
             while cur is not None:
                 chain.append(cur["text"])
-                segs.append(cur)
-                cur = cur["child"]
-            left = min(x["left"] for x in segs)
-            right = max(x["right"] for x in segs)
-            bbox = ((left + right) / 2, left, right, s["top"], segs[-1]["bottom"])
-            items.append((segs[-1]["bottom"], s["left"], chain, bbox))
+                last, cur = cur, cur["child"]
+            items.append((last["bottom"], s["left"], chain))
 
     # Порядок чтения как у человека: ряд за рядом сверху вниз, внутри ряда слева направо.
     # Подписи прижаты книзу карточки, поэтому ряд определяем по нижнему краю.
@@ -239,10 +236,18 @@ def _group_words(words, gap_factor=1.3, boxes_out=None):
             row.append(it)
     if row:
         rows.append(row)
-    ordered = [it for r in rows for it in sorted(r, key=lambda x: x[1])]
-    if boxes_out is not None:
-        boxes_out.extend(it[3] for it in ordered)
-    return [it[2] for it in ordered]
+    return [chain for r in rows for _b, _l, chain in sorted(r, key=lambda x: x[1])]
+
+
+def _chains_to_labels(chains):
+    """Цепочки строк -> подписи: текст чистим, пустые строки и подписи отбрасываем."""
+    labels = []
+    for chain in chains:
+        lines = [clean_text(t) for t in chain]
+        lines = [ln for ln in lines if ln]
+        if lines:
+            labels.append(lines)
+    return labels
 
 
 def _labels_from(image: Image.Image, min_conf: float):
@@ -263,13 +268,7 @@ def _labels_from(image: Image.Image, min_conf: float):
             continue
         words.append((data["left"][i], data["top"][i], data["width"][i],
                       data["height"][i], txt))
-    labels = []
-    for chain in _group_words(words):
-        lines = [clean_text(t) for t in chain]
-        lines = [ln for ln in lines if ln]
-        if lines:
-            labels.append(lines)
-    return labels
+    return _chains_to_labels(_group_words(words))
 
 
 def _tesseract_labels(img: Image.Image, min_conf: float = 25.0):
@@ -296,14 +295,21 @@ class EngineUnavailable(Exception):
 
 
 _rapid = None
+_rapid_lock = threading.Lock()
 last_engine = "tesseract"   # какой движок реально отработал в последний раз
 last_note = ""              # пояснение (например, почему RapidOCR не использован)
 
 
 def _get_rapid():
+    """Единственный экземпляр движка; потокобезопасно (прогрев и скан идут в разных потоках)."""
     global _rapid
-    if _rapid is not None:
+    with _rapid_lock:
+        if _rapid is None:
+            _rapid = _build_rapid()
         return _rapid
+
+
+def _build_rapid():
     try:
         from rapidocr import RapidOCR, LangRec, ModelType, OCRVersion
     except ImportError:
@@ -334,8 +340,7 @@ def _get_rapid():
             params = dict(params, **{"Global.text_score": 0.3})
             engine = RapidOCR(params=params)
             engine(dummy)                       # пробный прогон: ошибки конфигурации видны сразу
-            _rapid = engine
-            return _rapid
+            return engine
         except Exception as e:
             errors.append(f"вариант {i}: {str(e)[:90]}")
     raise EngineUnavailable(f"RapidOCR {ver} не запустился ({'; '.join(errors)}).")
@@ -373,39 +378,7 @@ def _enhance(img: Image.Image) -> Image.Image:
     return g.filter(ImageFilter.SHARPEN)
 
 
-class Label(list):
-    """Строки подписи + дополнительные сведения: ранг и количество."""
-    meta = None
-
-
-def detect_rank(img: Image.Image, cx: float, bottom: float, unit: float):
-    """Ранг по закрашенным ромбикам под подписью (мистификаторы, моды) или None."""
-    gray = ImageOps.grayscale(img.convert("RGB"))
-    x0, x1 = int(max(0, cx - 3.2 * unit)), int(min(gray.width, cx + 3.2 * unit))
-    y0, y1 = int(bottom + 0.1 * unit), int(min(gray.height, bottom + 1.4 * unit))
-    if x1 - x0 < 10 or y1 - y0 < 4:
-        return None
-    crop = gray.crop((x0, y0, x1, y1))
-    w, h = crop.size
-    px = list(crop.getdata())
-    hot = [sum(1 for y in range(h) if px[y * w + x] > 140) >= 2 for x in range(w)]
-    clusters, start, gap = [], None, 0
-    for x, on in enumerate(hot + [False] * 6):
-        if on:
-            if start is None:
-                start = x
-            gap = 0
-        elif start is not None:
-            gap += 1
-            if gap > 2:
-                end = x - gap
-                if end - start + 1 >= max(3, 0.2 * unit):
-                    clusters.append((start, end))
-                start = None
-    return len(clusters) if len(clusters) <= 10 else None
-
-
-_QTY = re.compile(r"^[xXхХ×]\s?(\d{1,3})$")
+_QTY_WORD = re.compile(r"^[xXхХ×]\s?\d{1,3}$")     # «x2» в углу карточки — это не название
 
 
 def _rapid_labels(img: Image.Image, variant: int = 0):
@@ -414,32 +387,8 @@ def _rapid_labels(img: Image.Image, variant: int = 0):
         img = _enhance(img)
     engine = _get_rapid()
     arr = np.array(img.convert("RGB"))[:, :, ::-1]            # BGR, как принято в OpenCV
-    words = _parse_rapid(engine(arr))
-    if not words:
-        return []
-    unit = sorted(w[3] for w in words)[len(words) // 2]       # типичная высота строки
-
-    qtys, text_words = [], []
-    for w in words:
-        mq = _QTY.match(w[4].strip())
-        if mq:
-            qtys.append((w[0] + w[2] / 2, w[1] + w[3] / 2, int(mq.group(1))))
-        else:
-            text_words.append(w)
-
-    boxes = []
-    chains = _group_words(text_words, gap_factor=0.6, boxes_out=boxes)
-    labels = []
-    for chain, (cx, _l, _r, top, bottom) in zip(chains, boxes):
-        lines = [clean_text(t) for t in chain]
-        lines = [ln for ln in lines if ln]
-        if lines:
-            lab = Label(lines)
-            lab.meta = {"rank": None, "qty": None, "_pos": (cx, top)}   # ранги не учитываем
-            labels.append(lab)
-
-    # количество («x2») не учитываем: такие надписи просто отбрасываются выше
-    return labels
+    words = [w for w in _parse_rapid(engine(arr)) if not _QTY_WORD.match(w[4].strip())]
+    return _chains_to_labels(_group_words(words, gap_factor=0.6))
 
 
 def warm_up():

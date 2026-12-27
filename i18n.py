@@ -11,7 +11,7 @@ LANG = "ru"
 PAIRS = [
     ("Сделай скриншот (Win+Shift+S) -> Кликни сюда -> Ctrl+V",
      "Take a screenshot (Win+Shift+S) -> Click here -> Ctrl+V"),
-    ("Копить результаты (не очищать окно между сканами)", "Keep results (don't clear between scans)"),
+    ("Копить результаты (не очищать между сканами)", "Keep results (don't clear between scans)"),
     ("Готов к работе. Вставьте скриншот через Ctrl+V.", "Ready. Paste a screenshot with Ctrl+V."),
     ("Первый запуск: загружаю полный список предметов Market...",
      "First run: downloading the full Market item list..."),
@@ -101,6 +101,23 @@ PAIRS = [
     ("вариант", "variant"),
     ("ранг", "rank"),
 ]
+PAIRS += [
+    ("Медленные запросы Market:", "Slow Market requests:"),
+    ("Цены получены за", "Prices received in"),
+    ("Получаю цены", "Fetching prices"),
+    ("Сначала дорогие", "Expensive first"),
+    ("дукатов     :", "ducats      :"),
+    ("Обновляю базу: добавляю дукаты...", "Updating the database: adding ducats..."),
+    ("Выберите цвет фона", "Choose the background colour"),
+    ("Свой оттенок…", "Custom shade…"),
+    ("Палитра", "Palette"),
+]
+PAIRS += [
+    ("Стоп (Esc)", "Stop (Esc)"),
+    ("Остановлено.", "Stopped."),
+    ("Запросов в секунду:", "Requests per second:"),
+    ("Одновременно:", "At once:"),
+]
 PAIRS.sort(key=lambda p: -len(p[0]))
 _SECONDS = re.compile(r"(\d) с(?=\s|$)")
 
@@ -132,6 +149,18 @@ def tr(text):
         if ru in text:
             text = text.replace(ru, en)
     return _SECONDS.sub(r"\1 s", text)
+
+
+def ducats_text(n):
+    """Плашка с дукатами: «[45 дукатов]» с правильным склонением."""
+    if LANG == "en":
+        return f"[{n} {'ducat' if n == 1 else 'ducats'}]"
+    last2, last = n % 100, n % 10
+    if 11 <= last2 <= 14 or last == 0 or last >= 5:
+        word = "дукатов"
+    else:
+        word = "дукат" if last == 1 else "дуката"
+    return f"[{n} {word}]"
 
 
 def item_name(m):

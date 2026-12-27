@@ -1,5 +1,6 @@
 """Клиент Warframe.Market (публичное API v2, при ошибке доступа — v1)."""
 import statistics
+import threading
 import time
 import requests
 
@@ -18,33 +19,76 @@ class ItemNotFound(MarketError):
     pass
 
 
+class Cancelled(Exception):
+    """Пользователь нажал «Стоп»."""
+
+
+_session = requests.Session()             # одно соединение на много запросов
+_rate_lock = threading.Lock()
+_next_slot = 0.0
+_interval = 1 / config.REQUESTS_PER_SECOND
+
+
+def set_rate(per_second):
+    global _interval
+    _interval = 1 / min(max(float(per_second), 0.5), 3.0)
+
+
+def _pause(seconds, cancel):
+    if cancel is None:
+        time.sleep(seconds)
+    elif cancel.wait(seconds):
+        raise Cancelled()
+
+
+def _throttle(cancel):
+    """Общая очередь: ВСЕ запросы (и повторы, и v1) стартуют не чаще лимита."""
+    global _next_slot
+    while True:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        with _rate_lock:
+            now = time.monotonic()
+            wait = _next_slot - now
+            if wait <= 0:
+                _next_slot = now + _interval
+                return
+        _pause(min(wait, 0.1), cancel)
+
+
 def item_url(slug: str) -> str:
     return f"{config.SITE_BASE}/{slug}"
 
 
-def _get_json(url, headers=None, timeout=None):
+def _get_json(url, headers=None, timeout=None, cancel=None):
     resp = None
     for attempt in range(3):          # до 3 попыток при таймауте/обрыве
+        # Зависший запрос лучше быстро повторить: ждём 5, затем 8 и 12 секунд
+        wait = timeout or config.REQUEST_TIMEOUT * (1, 1.6, 2.4)[attempt]
+        _throttle(cancel)
         try:
-            resp = requests.get(url, headers=headers or config.HEADERS,
-                                timeout=timeout or config.REQUEST_TIMEOUT)
+            resp = _session.get(url, headers=headers or config.HEADERS, timeout=wait)
+            if resp.status_code in (429, 509) and attempt < 2:
+                _pause(1.0 * (attempt + 1), cancel)      # сервер просит притормозить
+                continue
             break
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
             if attempt == 2:
                 if isinstance(e, requests.exceptions.Timeout):
                     raise MarketError("Таймаут: сервер Warframe.Market не ответил вовремя.")
                 raise MarketError("Нет соединения с интернетом или сервер недоступен.")
-            time.sleep(1.0)
+            _pause(0.3, cancel)
         except requests.exceptions.RequestException as e:
             raise MarketError(f"Ошибка сети: {e}")
 
     code = resp.status_code
     if code == 404:
         raise ItemNotFound(url)
-    if code == 429:
-        raise MarketHTTPError("Слишком много запросов (429). Подождите пару секунд.")
+    # 403 и 429 — это отказ, а не поломка v2: запрос в v1 только добавил бы нагрузку
+    if code in (429, 509):
+        raise MarketError("Слишком много запросов (429). Подождите пару секунд.")
     if code == 403:
-        raise MarketHTTPError("Сервер вернул HTTP 403 (доступ запрещён). Возможно, "
+        raise MarketError("Сервер вернул HTTP 403 (доступ запрещён). Возможно, "
                               "блокировка защиты сайта: попробуйте позже, другую сеть или VPN.")
     if code != 200:
         raise MarketHTTPError(f"Сервер вернул HTTP {code}.")
@@ -64,47 +108,61 @@ def _orders_from(data):
     raise MarketError("Неожиданный формат ответа API.")
 
 
+def _ducats(value):
+    """Дукаты из ответа API: целое > 0 или None."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
 def _items_from(data, language):
+    """[(название, slug, дукаты)] из ответа API v2 или v1."""
     out = []
     if isinstance(data, dict) and isinstance(data.get("data"), list):       # v2
         for it in data["data"]:
             i18n = it.get("i18n") or {}
             entry = i18n.get(language) or i18n.get("ru") or i18n.get("en") or {}
             if entry.get("name") and it.get("slug"):
-                out.append((entry["name"], it["slug"]))
+                out.append((entry["name"], it["slug"], _ducats(it.get("ducats"))))
         return out
     payload = data.get("payload") if isinstance(data, dict) else None        # v1
     if isinstance(payload, dict) and isinstance(payload.get("items"), list):
         for it in payload["items"]:
             if it.get("item_name") and it.get("url_name"):
-                out.append((it["item_name"], it["url_name"]))
+                out.append((it["item_name"], it["url_name"], None))
         return out
     raise MarketError("Неожиданный формат списка предметов.")
 
 
-def fetch_orders(slug: str) -> list:
+def _v2_or_v1(call_v2, call_v1, keep_not_found=False):
+    """Основной запрос к API v2; если сайт ответил ошибкой — пробуем v1."""
     try:
-        return _orders_from(_get_json(f"{config.API_V2}/orders/item/{slug}"))
+        return call_v2()
     except MarketHTTPError as first:
         try:
-            return _orders_from(_get_json(f"{config.API_V1}/items/{slug}/orders"))
+            return call_v1()
         except ItemNotFound:
-            raise
+            if keep_not_found:
+                raise
+            raise first
         except MarketError:
             raise first
+
+
+def fetch_orders(slug: str, cancel=None) -> list:
+    return _v2_or_v1(
+        lambda: _orders_from(_get_json(f"{config.API_V2}/orders/item/{slug}", cancel=cancel)),
+        lambda: _orders_from(_get_json(f"{config.API_V1}/items/{slug}/orders", cancel=cancel)),
+        keep_not_found=True,
+    )
 
 
 def fetch_all_items(language: str = "ru"):
-    """Полный список предметов Market: [(название на языке, slug), ...]."""
+    """Полный список предметов Market: [(название на языке, slug, дукаты), ...]."""
     headers = dict(config.HEADERS)
     headers["Language"] = language
-    try:
-        return _items_from(_get_json(f"{config.API_V2}/items", headers, 30), language)
-    except MarketHTTPError as first:
-        try:
-            return _items_from(_get_json(f"{config.API_V1}/items", headers, 30), language)
-        except MarketError:
-            raise first
+    return _v2_or_v1(
+        lambda: _items_from(_get_json(f"{config.API_V2}/items", headers, 30), language),
+        lambda: _items_from(_get_json(f"{config.API_V1}/items", headers, 30), language),
+    )
 
 
 # ---------- анализ ----------

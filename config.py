@@ -44,14 +44,20 @@ API_V2 = "https://api.warframe.market/v2"
 API_V1 = "https://api.warframe.market/v1"  # запасной вариант
 SITE_BASE = "https://warframe.market/items"
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) WFClipboardPriceChecker/1.1",
+    # Правила Warframe.Market: честно называть свою программу и НЕ притворяться браузером.
+    # Желательно добавить ссылку: "WFClipboardPriceChecker/1.2 (+https://github.com/ВАШ_НИК/репозиторий)"
+    "User-Agent": "WFClipboardPriceChecker/1.2",
     "Platform": "pc",
     "Language": "en",
     "Crossplay": "true",
     "Accept": "application/json",
 }
-REQUEST_TIMEOUT = 15      # секунд
-REQUEST_DELAY = 0.35      # пауза между запросами (лимит API ~3 запроса/сек)
+REQUEST_TIMEOUT = 5      # секунд
+# Значения по умолчанию; меняются в окне программы (сохраняются в settings.json)
+REQUESTS_PER_SECOND = 2.5  # лимит API — не больше 3 в секунду
+PRICE_WORKERS = 3          # сколько запросов могут ждать ответа одновременно
+RPS_CHOICES = (1.0, 1.5, 2.0, 2.5, 3.0)
+WORKER_CHOICES = (1, 2, 3, 4, 5)
 TOP_N_AVG = 5             # сколько самых дешёвых лотов усреднять
 
 # --- Сопоставление названий ---
