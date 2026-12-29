@@ -31,7 +31,7 @@ That's it. On the first launch the app downloads the full item list from Warfram
 
 **1. Select the area with items in the game** (`Win+Shift+S`) — relic rewards, inventory, mods, arcanes, Prime parts:
 
-<img src="screenshots/1-game-screenshot.png" alt="Game screenshot with Prime parts" width="720">
+<img src="screenshots/1-game-screenshot-en.png" alt="Game screenshot with Prime parts" width="720">
 
 **2. Paste it into the app** (`Ctrl+V`) — the program reads the item names:
 
